@@ -1,0 +1,5 @@
+{
+  "name": "Sync to Gogs",
+  "description": "Automatically sync the GitHub repository's all branches and tags to the Gogs repository. It also supports manual execution, which allows for forced pushes.",
+  "iconName": "octicon sync"
+}

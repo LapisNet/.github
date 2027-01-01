@@ -1,0 +1,101 @@
+name: Sync to Gogs
+
+on:
+  push:
+  # schedule: [ cron: '* * * * *' ]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force push'
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      force:
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      KEY_TO_GOGS:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-to-gogs-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    steps:
+      - name: Sync to Gogs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_DELETED: ${{ github.event.deleted }}
+          EVENT_FORCED: ${{ github.event.forced }}
+          EVENT_AFTER: ${{ github.event.after }}
+          INPUT_FORCE: ${{ inputs.force }}
+          GH_TOKEN: ${{ github.token }}
+          KEY_TO_GOGS: ${{ secrets.KEY_TO_GOGS }}
+          GOGS_REPO_URL: ${{ vars.GOGS_REPO_URL }}
+          GOGS_BASE_URL: ${{ vars.GOGS_BASE_URL }}
+          GOGS_SSH_PORT: ${{ vars.GOGS_SSH_PORT || '10022' }}
+        run: |
+          set -euo pipefail
+          trap 'ssh -S "$RUNNER_TEMP/ssh.sock" -O exit _ 2>/dev/null || true' EXIT
+
+          [[ -n "$KEY_TO_GOGS" ]] || { echo "::error::KEY_TO_GOGS secret is empty"; exit 1; }
+          [[ -n "${GOGS_REPO_URL:-$GOGS_BASE_URL}" ]] || { echo "::error::Requires GOGS_REPO_URL or GOGS_BASE_URL"; exit 1; }
+
+          GOGS_RAW="${GOGS_REPO_URL:-${GOGS_BASE_URL%/}/${GITHUB_REPOSITORY}}"
+          GOGS_RAW="${GOGS_RAW#*://}"
+          GOGS_RAW="${GOGS_RAW#*@}"
+          [[ "$GOGS_RAW" == */* ]] || { echo "::error::Unsupported GOGS URL format: $GOGS_RAW"; exit 1; }
+          GOGS_HOSTPORT="${GOGS_RAW%%/*}"
+          GOGS_HOST="${GOGS_HOSTPORT%%:*}"
+          GOGS_PATH="${GOGS_RAW#*/}"
+          GOGS_SSH="ssh://git@${GOGS_HOST}/${GOGS_PATH%.git}.git"
+          GH_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          umask 077
+          printf '%s\n' "$KEY_TO_GOGS" > "$RUNNER_TEMP/key"
+
+          export GIT_SSH_COMMAND="ssh -p ${GOGS_SSH_PORT} -i $RUNNER_TEMP/key \
+            -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR -o BatchMode=yes \
+            -o ControlMaster=auto -o ControlPath=$RUNNER_TEMP/ssh.sock -o ControlPersist=30"
+
+          FORCE=""
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_FORCED" == "true" || "$INPUT_FORCE" == "true" ]]; then
+            FORCE="+"
+          fi
+
+          if [[ "$EVENT_NAME" != "push" ]]; then
+            git clone --bare -q "$GH_URL" repo
+            git -C repo push -q "$GOGS_SSH" \
+              "${FORCE}refs/heads/*:refs/heads/*" \
+              "${FORCE}refs/tags/*:refs/tags/*"
+            exit 0
+          fi
+
+          REF="${GITHUB_REF}"
+          [[ -n "$REF" ]] || { echo "::error::GITHUB_REF is empty on push event"; exit 1; }
+
+          git init --bare -q repo
+          REMOTE_SHA=$(git ls-remote "$GOGS_SSH" "$REF" | awk -v ref="$REF" '$2 == ref {print $1; exit}')
+
+          if [[ "$EVENT_DELETED" == "true" ]]; then
+            if [[ -n "$REMOTE_SHA" ]]; then
+              git -C repo push -q "$GOGS_SSH" ":${REF}"
+            else
+              echo "::notice::Ref $REF already absent on Gogs"
+            fi
+          elif [[ -z "$EVENT_AFTER" || "$REMOTE_SHA" != "$EVENT_AFTER" ]]; then
+            git -C repo fetch --no-tags -q "$GH_URL" "${REF}"
+            git -C repo push -q "$GOGS_SSH" "${FORCE}FETCH_HEAD:${REF}"
+          else
+            echo "::notice::Ref $REF already up-to-date on Gogs (${REMOTE_SHA})"
+          fi
